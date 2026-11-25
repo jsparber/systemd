@@ -133,6 +133,14 @@ static const char *device_fit_table[_DEVICE_FIT_MAX] = {
 
 DEFINE_PRIVATE_STRING_TABLE_LOOKUP_TO_STRING(device_fit, DeviceFit);
 
+typedef struct Partition {
+        bool found;
+        char *node;
+        char *label;
+
+        char *mountpoint;
+} Partition;
+
 typedef struct SysInstallContext {
         bool copy_locale;
         bool copy_keymap;
@@ -144,6 +152,8 @@ typedef struct SysInstallContext {
         char *kernel_filename;
         int kernel_fd;
         bool touch_variables;
+
+        Partition partitions[_PARTITION_DESIGNATOR_MAX];
 
         sd_varlink *repart_link;
 
@@ -573,6 +583,8 @@ static int handle_repart_reply(
                 const char *phase;
                 const char *object;
                 unsigned progress;
+
+                sd_json_variant *partition;
         } p = {
                 .min_size = UINT64_MAX,
                 .current_size = UINT64_MAX,
@@ -581,18 +593,58 @@ static int handle_repart_reply(
         };
 
         static const sd_json_dispatch_field dispatch_table[] = {
-                { "minimalSizeBytes", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64,       voffsetof(p, min_size),     0 },
-                { "currentSizeBytes", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64,       voffsetof(p, current_size), 0 },
-                { "needFreeBytes",    _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64,       voffsetof(p, need_free),    0 },
-                { "phase",            _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_const_string, voffsetof(p, phase),        0 },
-                { "object",           _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_const_string, voffsetof(p, object),       0 },
-                { "progress",         _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint,         voffsetof(p, progress),     0 },
+                { "minimalSizeBytes", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64,        voffsetof(p, min_size),     0 },
+                { "currentSizeBytes", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64,        voffsetof(p, current_size), 0 },
+                { "needFreeBytes",    _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64,        voffsetof(p, need_free),    0 },
+                { "phase",            _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_const_string,  voffsetof(p, phase),        0 },
+                { "object",           _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_const_string,  voffsetof(p, object),       0 },
+                { "progress",         _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint,          voffsetof(p, progress),     0 },
+                { "progress",         _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint,          voffsetof(p, progress),     0 },
+                { "partition",        _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_variant_noref, voffsetof(p, partition),    0 },
                 {}
         };
 
         r = sd_json_dispatch(reply, dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &p);
         if (r < 0)
                 return result->ret = r;
+
+        if (p.partition) {
+                PartitionDesignator designator;
+
+                struct partition {
+                    const char *type;
+                    const char *label;
+                    const char *node;
+                    const char *mountpoint;
+                } partition;
+
+                static const sd_json_dispatch_field partition_dispatch_table[] = {
+                    { "type",       SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, offsetof(struct partition, type),       0              },
+                    { "label",      SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, offsetof(struct partition, label),      0              },
+                    { "node",       SD_JSON_VARIANT_STRING, json_dispatch_const_path,      offsetof(struct partition, node),       SD_JSON_STRICT },
+                    { "mountpoint", SD_JSON_VARIANT_STRING, json_dispatch_const_path,      offsetof(struct partition, mountpoint), SD_JSON_STRICT },
+                    {},
+                };
+
+                r = sd_json_dispatch(p.partition, partition_dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &partition);
+                if (r < 0)
+                        return result->ret = r;
+
+                log_error("Got partiton with type=%s, label=%s, node=%s, mountpoint=%s", partition.type, partition.label, partition.node, partition.mountpoint);
+
+                designator = partition_designator_from_string(partition.type);
+                if (result->context->partitions[designator].found) {
+                    // TODO: check if we should use this parititon
+                    log_error("Should use a differnt parititon, because we found two off the same type");
+                } else {
+                        result->context->partitions[designator] = (Partition) {
+                                .found = true,
+                                .label = strdup(partition.label),
+                                .node = strdup(partition.node),
+                                .mountpoint = strdup(partition.mountpoint),
+                        };
+                }
+        }
 
         if (error_id) {
                 const char *sysinstall_error_id = NULL;

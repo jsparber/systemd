@@ -4653,11 +4653,12 @@ static int volume_label(const Partition *p, char **ret) {
 static int context_dump_partitions(Context *context) {
         _cleanup_(table_unrefp) Table *t = NULL;
         uint64_t sum_padding = 0, sum_size = 0;
+        bool json = context->link || sd_json_format_enabled(arg_json_format_flags);
         int r;
         const size_t roothash_col = 14, dropin_files_col = 15, split_path_col = 16, manifest_path_col = 17;
         bool has_roothash = false, has_dropin_files = false, has_split_path = false, has_manifest_path = false;
 
-        if (context->n_partitions == 0 && !sd_json_format_enabled(arg_json_format_flags)) {
+        if (context->n_partitions == 0 && !json) {
                 log_info("Empty partition table.");
                 return 0;
         }
@@ -4691,7 +4692,7 @@ static int context_dump_partitions(Context *context) {
         table_set_json_field_name(t, 15, "drop-in_files");
 
         if (!DEBUG_LOGGING) {
-                if (!sd_json_format_enabled(arg_json_format_flags))
+                if (!json)
                         (void) table_set_display(t, (size_t) 0, (size_t) 1, (size_t) 2, (size_t) 3, (size_t) 4,
                                                     (size_t) 8, (size_t) 9, (size_t) 12, roothash_col, dropin_files_col,
                                                     split_path_col, manifest_path_col);
@@ -4720,6 +4721,7 @@ static int context_dump_partitions(Context *context) {
 
         size_t cur_n_partition = 0;
         LIST_FOREACH(partitions, p, context->partitions) {
+                _cleanup_(sd_json_variant_unrefp) sd_json_variant *partition = NULL;
                 _cleanup_free_ char *size_change = NULL, *padding_change = NULL, *partname = NULL, *rh = NULL;
                 char uuid_buffer[SD_ID128_UUID_STRING_MAX];
                 const char *label, *activity = NULL;
@@ -4785,9 +4787,45 @@ static int context_dump_partitions(Context *context) {
                 has_dropin_files = has_dropin_files || !strv_isempty(p->drop_in_files);
                 has_split_path = has_split_path || !isempty(p->split_path);
                 has_manifest_path = has_manifest_path || !isempty(p->manifest_path);
+
+                if (context->link) {
+                        sd_id128_t uuid = p->new_uuid_is_set ? p->new_uuid : p->current_uuid;
+
+                        r = sd_json_buildo(
+                                        &partition,
+                                        //SD_JSON_BUILD_PAIR_STRING(
+                                        //                "type",
+                                        //                gpt_partition_type_uuid_to_string_harder(p->type.uuid, uuid_buffer)),
+                                        SD_JSON_BUILD_PAIR_ID128("type", p->type.uuid),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("label", label),
+                                        SD_JSON_BUILD_PAIR_UUID("uuid", uuid),
+                                        SD_JSON_BUILD_PAIR_UNSIGNED("partno", p->partno),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("file", p->definition_path),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("node", partname),
+                                        SD_JSON_BUILD_PAIR_UNSIGNED("offset", p->offset),
+                                        JSON_BUILD_PAIR_UNSIGNED_NOT_EQUAL("old_size", p->current_size, UINT64_MAX),
+                                        SD_JSON_BUILD_PAIR_UNSIGNED("raw_size", p->new_size),
+                                        JSON_BUILD_PAIR_UNSIGNED_NOT_EQUAL("old_padding", p->current_padding, UINT64_MAX),
+                                        SD_JSON_BUILD_PAIR_UNSIGNED("raw_padding", p->new_padding),
+                                        SD_JSON_BUILD_PAIR_STRING("activity", activity ?: "unchanged"),
+                                        //SD_JSON_BUILD_PAIR_CONDITION(DEBUG_LOGGING, "size", SD_JSON_BUILD_STRING(size_change)),
+                                        //SD_JSON_BUILD_PAIR_CONDITION(DEBUG_LOGGING, "padding", SD_JSON_BUILD_STRING(padding_change)),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("roothash", rh),
+                                        //JSON_BUILD_PAIR_STRING_NON_EMPTY("drop-in_files", p->drop_in_files),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("split_path", p->split_path),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("manifest_path", p->manifest_path),
+                                        JSON_BUILD_PAIR_STRING_NON_EMPTY("mountpoint", p->block_device_replace)
+                                        );
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to build JSON object for partition: %m");
+
+                        r = sd_varlink_notifybo(context->link, SD_JSON_BUILD_PAIR_VARIANT("partition", partition));
+                        if (r < 0)
+                                log_debug_errno(r, "Failed to send Varlink partition notification, ignoring: %m");
+                }
         }
 
-        if (!sd_json_format_enabled(arg_json_format_flags) && (sum_padding > 0 || sum_size > 0)) {
+        if (!json && (sum_padding > 0 || sum_size > 0)) {
                 const char *a, *b;
 
                 a = strjoina(glyph(GLYPH_SIGMA), " = ", FORMAT_BYTES(sum_size));
@@ -4839,6 +4877,12 @@ static int context_dump_partitions(Context *context) {
                 r = table_hide_column_from_display(t, manifest_path_col);
                 if (r < 0)
                         return log_error_errno(r, "Failed to set columns to display: %m");
+        }
+
+        if (context->link) {
+                r = sd_varlink_flush(context->link);
+                if (r < 0)
+                        log_debug_errno(r, "Failed to flush Varlink partition notification, ignoring: %m");
         }
 
         return table_print_with_pager(t, arg_json_format_flags, arg_pager_flags, arg_legend);
@@ -13298,6 +13342,10 @@ static int vl_method_run(
                 return r;
 
         r = context_write_eltorito(context);
+        if (r < 0)
+                return r;
+
+        r = context_dump_partitions(context);
         if (r < 0)
                 return r;
 

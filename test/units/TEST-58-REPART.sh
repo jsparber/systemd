@@ -2870,7 +2870,7 @@ EOF
 }
 
 testcase_varlink_run() {
-    local defs
+    local defs imgs output
 
     defs="$(mktemp --directory "/tmp/test-repart.defs.XXXXXXXXXX")"
     imgs="$(mktemp --directory "/var/tmp/test-repart.imgs.XXXXXXXXXX")"
@@ -2899,14 +2899,20 @@ EOF
 
     REPART="$(which systemd-repart)"
     truncate -s 50M "$imgs/disk2.img"
-    varlinkctl call "$REPART" io.systemd.Repart.Run '{"definitions":["'"$defs"'"],"empty":"force","seed":"'"$seed"'","dryRun":false,"node":"'"$imgs/disk2.img"'"}'
+    output="$(varlinkctl call "$REPART" io.systemd.Repart.Run '{"definitions":["'"$defs"'"],"empty":"force","seed":"'"$seed"'","dryRun":false,"node":"'"$imgs/disk2.img"'"}')"
+    jq -e '.partitions | length == 2 and all(.[]; has("type") and has("partno"))' <<<"$output" >/dev/null
 
     # Compare that the version from the command line and via Varlink result in the bit exact same output
     cmp "$imgs/disk1.img" "$imgs/disk2.img"
 
     # Try once more, this time with progress info
     truncate -s 50M "$imgs/disk3.img"
-    varlinkctl --more --collect call "$REPART" io.systemd.Repart.Run '{"definitions":["'"$defs"'"],"empty":"force","seed":"'"$seed"'","dryRun":false,"node":"'"$imgs/disk3.img"'"}'
+    output="$(varlinkctl --more --collect call "$REPART" io.systemd.Repart.Run '{"definitions":["'"$defs"'"],"empty":"force","seed":"'"$seed"'","dryRun":false,"node":"'"$imgs/disk3.img"'"}')"
+    jq --seq --slurp -e '
+        [.[] | select(has("partition")) | .partition] as $partitions |
+        ($partitions | length == 2) and all($partitions[]; has("type") and has("partno")) and
+        any(.[]; .partitions | length == 2)
+    ' <<<"$output" >/dev/null
 
     cmp "$imgs/disk1.img" "$imgs/disk3.img"
 }
