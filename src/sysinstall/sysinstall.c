@@ -568,44 +568,131 @@ static int sysinstall_context_notify(
         return 0;
 }
 
-static int get_mount_fd_from_path(const char *mount_path, int *ret_fd) {
-        _cleanup_close_ int fd = -EBADF;
+static int parse_repart_partition(SysInstallContext *context,
+                                  sd_json_variant   *variant) {
 
-        assert(mount_path);
-        assert(ret_fd);
+        GptPartitionType gpt_type;
+        _cleanup_free_ char *o = NULL;
+        const char *options = NULL;
+        int r;
 
-        /* Creates a detached clone of the mount at mount_path */
-        fd = open_tree(AT_FDCWD, mount_path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT);
-        if (fd < 0)
-                return -errno;
+        assert(context);
 
-        *ret_fd = TAKE_FD(fd);
+        if (!variant) {
+                return 0;
+        }
+
+        struct {
+                const char *label;
+                const char *node;
+                sd_id128_t type;
+                sd_id128_t uuid;
+                int64_t partno;
+                uint64_t raw_size;
+                uint64_t offset;
+                const char *mountpoint;
+        } partition = {
+                .label = NULL,
+                .node = NULL,
+                .mountpoint = NULL,
+        };
+
+        static const sd_json_dispatch_field partition_dispatch_table[] = {
+                { "type",       SD_JSON_VARIANT_STRING,   sd_json_dispatch_id128,        voffsetof(partition, type),       0              },
+                { "label",      SD_JSON_VARIANT_STRING,   sd_json_dispatch_const_string, voffsetof(partition, label),      0              },
+                { "node",       SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, node),       SD_JSON_STRICT },
+                { "node",       SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, node),       SD_JSON_STRICT },
+                { "uuid",       SD_JSON_VARIANT_STRING,   sd_json_dispatch_id128,        voffsetof(partition, uuid),       0              },
+                { "partno",     SD_JSON_VARIANT_INTEGER,  sd_json_dispatch_int64,        voffsetof(partition, partno),     0              },
+                { "raw_size",   SD_JSON_VARIANT_UNSIGNED, sd_json_dispatch_uint64,       voffsetof(partition, raw_size),   0              },
+                { "offset",     SD_JSON_VARIANT_UNSIGNED, sd_json_dispatch_uint64,       voffsetof(partition, offset),     0              },
+                { "mountpoint", SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, mountpoint), SD_JSON_STRICT },
+                {},
+        };
+
+        r = sd_json_dispatch(variant, partition_dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &partition);
+        if (r < 0) {
+                return log_error_errno(r, "Failed to parse repart partitions %m");
+        }
+
+        gpt_type = gpt_partition_type_from_uuid(partition.type);
+        if (gpt_type.designator < 0 || gpt_type.designator >= _PARTITION_DESIGNATOR_MAX)
+                return 0;
+
+        if (gpt_type.arch >= 0 && gpt_type.arch != native_architecture())
+                return 0;
+
+        log_error("Got partiton with type=%s, label=%s, node=%s, mountpoint=%s", partition_designator_to_string(gpt_type.designator), partition.label, partition.node, partition.mountpoint);
+
+        /* TODO: mount_image_privatly sets the mount_options to NULL */
+        options = mount_options_from_designator(/* mount_options= */ NULL, gpt_type.designator);
+        if (options) {
+                o = strdup(options);
+                if (!o)
+                        return -ENOMEM;
+        }
+
+        if (context->dissected_image->partitions[gpt_type.designator].found) {
+                    // TODO: check if we should use this parititon
+                    log_error("Should use a differnt parititon, because we found two of the same type");
+                    return 0;
+        } else {
+                _cleanup_close_ int fsmount_fd = - EBADF;
+                _cleanup_close_ int mount_nodefd = -EBADF;
+                _cleanup_free_ char *fstype = NULL;
+
+                if (partition.mountpoint) {
+                        struct statfs sfs;
+                        const char *f = NULL;
+
+                        fsmount_fd = open_tree(AT_FDCWD, partition.mountpoint, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT);
+                        if (fsmount_fd < 0)
+                                return -errno;
+
+                        if (statfs(partition.mountpoint, &sfs) < 0)
+                                return log_debug_errno(errno, "Failed to statfs %s: %m", partition.mountpoint);
+
+                        f = fs_type_to_string(sfs.f_type);
+                        if (f) {
+                                fstype = strdup(f);
+                                if (!fstype)
+                                        return -ENOMEM;
+                        }
+                }
+
+                mount_nodefd = xopenat(AT_FDCWD, partition.node, O_RDONLY|O_NONBLOCK|O_NOCTTY);
+                if (mount_nodefd < 0)
+                        return mount_nodefd;
+
+                if (!fstype) {
+                        r = probe_filesystem_full(mount_nodefd, partition.node, /* offset= */ 0, UINT64_MAX, /* restrict_fstypes= */ true, &fstype);
+                        if (r < 0)
+                                return r;
+                }
+
+                context->dissected_image->partitions[gpt_type.designator] = (DissectedPartition) {
+                        .found = true,
+                        .rw = (gpt_type.designator == PARTITION_XBOOTLDR || gpt_type.designator == PARTITION_ESP),
+                        .growfs = false, /* TODO: Not sure we want to grow */
+                        .partno = (partition.partno >= 0) ? partition.partno + 1 : -1, /* repart uses 0-based partno */
+                        .architecture = gpt_type.arch,
+                        .node = strdup(partition.node),
+                        .label = strdup(partition.label),
+                        .uuid = partition.uuid,
+                        .type_uuid = partition.type,
+                        .mount_options = TAKE_PTR(o),
+                        .mount_node_fd = TAKE_FD(mount_nodefd),
+                        .offset = partition.offset,
+                        .size = partition.raw_size,
+                        .fsmount_fd = TAKE_FD(fsmount_fd),
+                        .fstype = TAKE_PTR(fstype),
+                        .decrypted_node = NULL,
+                };
+        }
+
         return 0;
 }
 
-static int get_device_path_from_mountpoint(const char *mount_path, char **ret_devnode) {
-        _cleanup_(sd_device_unrefp) sd_device *dev = NULL;
-        struct stat st;
-        const char *node;
-        int r;
-
-        assert(mount_path);
-        assert(ret_devnode);
-
-        if (stat(mount_path, &st) < 0)
-                return -errno;
-
-        /* Look up the block device from the mount point's st_dev */
-        r = sd_device_new_from_devnum(&dev, 'b', st.st_dev);
-        if (r < 0)
-                return r;
-
-        r = sd_device_get_devname(dev, &node);
-        if (r < 0)
-                return r;
-
-        return strdup_to(ret_devnode, node);
-}
 
 typedef struct RepartResult {
         int ret;
@@ -657,127 +744,9 @@ static int handle_repart_reply(
         if (r < 0)
                 return result->ret = r;
 
-        if (p.partition) {
-                GptPartitionType gpt_type;
-                _cleanup_free_ char *o = NULL;
-                const char *options = NULL;
-
-                struct {
-                    const char *label;
-                    const char *node;
-                    sd_id128_t type;
-                    sd_id128_t uuid;
-                    int64_t partno;
-                    uint64_t raw_size;
-                    uint64_t offset;
-                    const char *mountpoint;
-                } partition = {
-                    .label = NULL,
-                    .node = NULL,
-                    .mountpoint = NULL,
-                };
-
-                static const sd_json_dispatch_field partition_dispatch_table[] = {
-                    { "type",       SD_JSON_VARIANT_STRING,   sd_json_dispatch_id128,        voffsetof(partition, type),       0              },
-                    { "label",      SD_JSON_VARIANT_STRING,   sd_json_dispatch_const_string, voffsetof(partition, label),      0              },
-                    { "node",       SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, node),       SD_JSON_STRICT },
-                    { "node",       SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, node),       SD_JSON_STRICT },
-                    { "uuid",       SD_JSON_VARIANT_STRING,   sd_json_dispatch_id128,        voffsetof(partition, uuid),       0              },
-                    { "partno",     SD_JSON_VARIANT_INTEGER,  sd_json_dispatch_int64,        voffsetof(partition, partno),     0              },
-                    { "raw_size",   SD_JSON_VARIANT_UNSIGNED, sd_json_dispatch_uint64,       voffsetof(partition, raw_size),   0              },
-                    { "offset",     SD_JSON_VARIANT_UNSIGNED, sd_json_dispatch_uint64,       voffsetof(partition, offset),     0              },
-                    { "mountpoint", SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, mountpoint), SD_JSON_STRICT },
-                    {},
-                };
-
-                log_error("Got partition before dispatch");
-                r = sd_json_dispatch(p.partition, partition_dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &partition);
-                if (r < 0) {
-                    log_error_errno(r, "Failed dispatch %m");
-                        return result->ret = r;
-                }
-
-                log_error("Got partiton with abel=%s, node=%s", partition.label, partition.node);
-
-                gpt_type = gpt_partition_type_from_uuid(partition.type);
-                if (gpt_type.designator < 0 || gpt_type.designator >= _PARTITION_DESIGNATOR_MAX)
-                        return result->ret = 0; /* TODO: is this correct? */
-
-                if (gpt_type.arch >= 0 && gpt_type.arch != native_architecture())
-                        return result->ret = 0; /* TODO: is this correct? */
-
-                log_error("Got partiton with type=%s, label=%s, node=%s, mountpoint=%s", partition_designator_to_string(gpt_type.designator), partition.label, partition.node, partition.mountpoint);
-
-                /* TODO: mount_image_privatly sets the mount_options to NULL */
-                options = mount_options_from_designator(/* mount_options= */ NULL, gpt_type.designator);
-                if (options) {
-                        o = strdup(options);
-                        if (!o)
-                                return -ENOMEM;
-                }
-
-                log_error("Found designator: %s", partition_designator_to_string(gpt_type.designator));
-                if (result->context->dissected_image->partitions[gpt_type.designator].found) {
-                    // TODO: check if we should use this parititon
-                    log_error("Should use a differnt parititon, because we found two of the same type");
-                    return 0;
-                } else {
-                        _cleanup_close_ int fsmount_fd = - EBADF;
-                        _cleanup_close_ int mount_nodefd = -EBADF;
-                        _cleanup_free_ char *fstype = NULL;
-                        //_cleanup_free_ char *decrypted_node = NULL;
-
-                        if (partition.mountpoint) {
-                                r = get_mount_fd_from_path(partition.mountpoint, &fsmount_fd);
-                                if (r < 0)
-                                        return 0;
-
-                              //  r = get_device_path_from_mountpoint(partition.mountpoint, &decrypted_node);
-                              //  log_error("Found decrypted node %s", decrypted_node);
-                              //  if (r < 0)
-                              //          return r;
-                                struct statfs sfs;
-
-                                if (statfs(partition.mountpoint, &sfs) < 0)
-                                    return log_debug_errno(errno, "Failed to statfs %s: %m", partition.mountpoint);
-
-                            /* Returns a static string like "btrfs", "ext4", "tmpfs", "overlayfs", etc. */
-                            const char *fstype2 = fs_type_to_string(sfs.f_type);
-                            fstype = strdup(fstype2);
-                        }
-
-                        mount_nodefd = xopenat(AT_FDCWD, partition.node, O_RDONLY|O_NONBLOCK|O_NOCTTY);
-                        if (mount_nodefd < 0)
-                                return mount_nodefd;
-
-                        if (!fstype) {
-                                r = probe_filesystem_full(mount_nodefd, partition.node, /* offset= */ 0, UINT64_MAX, /* restrict_fstypes= */ true, &fstype);
-                                if (r < 0)
-                                        return r;
-                        }
-
-                        log_error("Found partition %s with label: %s with fstype: %s", partition.node, partition.label, fstype);
-                        result->context->dissected_image->partitions[gpt_type.designator] = (DissectedPartition) {
-                                .found = true,
-                                .rw = (gpt_type.designator == PARTITION_XBOOTLDR || gpt_type.designator == PARTITION_ESP),
-                                .growfs = false, /* TODO: Not sure we want to grow */
-                                .partno = (partition.partno >= 0) ? partition.partno + 1 : -1, /* repart uses 0-based partno */
-                                .architecture = gpt_type.arch,
-                                .node = strdup(partition.node),
-                                .label = strdup(partition.label),
-                                .uuid = partition.uuid,
-                                .type_uuid = partition.type,
-                                .mount_options = TAKE_PTR(o),
-                                .mount_node_fd = TAKE_FD(mount_nodefd),
-                                .offset = partition.offset,
-                                .size = partition.raw_size,
-                                .fsmount_fd = TAKE_FD(fsmount_fd),
-                                .fstype = TAKE_PTR(fstype),
-                                .decrypted_node = NULL,
-                                //.mountpoint = strdup(partition.mountpoint),
-                        };
-                }
-        }
+        r = parse_repart_partition(result->context, p.partition);
+        if (r < 0)
+                return r;
 
         if (error_id) {
                 const char *sysinstall_error_id = NULL;

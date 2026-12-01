@@ -4793,9 +4793,6 @@ static int context_dump_partitions(Context *context) {
 
                         r = sd_json_buildo(
                                         &partition,
-                                        //SD_JSON_BUILD_PAIR_STRING(
-                                        //                "type",
-                                        //                gpt_partition_type_uuid_to_string_harder(p->type.uuid, uuid_buffer)),
                                         SD_JSON_BUILD_PAIR_ID128("type", p->type.uuid),
                                         JSON_BUILD_PAIR_STRING_NON_EMPTY("label", label),
                                         SD_JSON_BUILD_PAIR_UUID("uuid", uuid),
