@@ -1,13 +1,19 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <locale.h>
+#include <linux/loop.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <unistd.h>
+#include <sys/statfs.h>
 
 #include "sd-daemon.h"
+#include "sd-device.h"
 #include "sd-json.h"
 #include "sd-varlink.h"
 
+#include "filesystems.h"
+#include "stat-util.h"
 #include "alloc-util.h"
 #include "ansi-color.h"
 #include "blockdev-list.h"
@@ -36,7 +42,9 @@
 #include "loop-util.h"
 #include "machine-credential.h"
 #include "main-func.h"
+#include "mkdir.h"
 #include "mount-util.h"
+#include "namespace-util.h"
 #include "os-util.h"
 #include "parse-argument.h"
 #include "parse-util.h"
@@ -153,7 +161,7 @@ typedef struct SysInstallContext {
         int kernel_fd;
         bool touch_variables;
 
-        Partition partitions[_PARTITION_DESIGNATOR_MAX];
+        DissectedImage *dissected_image;
 
         sd_varlink *repart_link;
 
@@ -175,6 +183,8 @@ static void sysinstall_context_done(SysInstallContext *c) {
         sd_varlink_flush_close_unref(c->repart_link);
 
         sd_varlink_unref(c->link);
+
+        dissected_image_unref(c->dissected_image);
 }
 
 static int parse_argv(int argc, char *argv[]) {
@@ -558,6 +568,45 @@ static int sysinstall_context_notify(
         return 0;
 }
 
+static int get_mount_fd_from_path(const char *mount_path, int *ret_fd) {
+        _cleanup_close_ int fd = -EBADF;
+
+        assert(mount_path);
+        assert(ret_fd);
+
+        /* Creates a detached clone of the mount at mount_path */
+        fd = open_tree(AT_FDCWD, mount_path, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_NO_AUTOMOUNT);
+        if (fd < 0)
+                return -errno;
+
+        *ret_fd = TAKE_FD(fd);
+        return 0;
+}
+
+static int get_device_path_from_mountpoint(const char *mount_path, char **ret_devnode) {
+        _cleanup_(sd_device_unrefp) sd_device *dev = NULL;
+        struct stat st;
+        const char *node;
+        int r;
+
+        assert(mount_path);
+        assert(ret_devnode);
+
+        if (stat(mount_path, &st) < 0)
+                return -errno;
+
+        /* Look up the block device from the mount point's st_dev */
+        r = sd_device_new_from_devnum(&dev, 'b', st.st_dev);
+        if (r < 0)
+                return r;
+
+        r = sd_device_get_devname(dev, &node);
+        if (r < 0)
+                return r;
+
+        return strdup_to(ret_devnode, node);
+}
+
 typedef struct RepartResult {
         int ret;
         SysInstallContext *context;
@@ -609,39 +658,123 @@ static int handle_repart_reply(
                 return result->ret = r;
 
         if (p.partition) {
-                PartitionDesignator designator;
+                GptPartitionType gpt_type;
+                _cleanup_free_ char *o = NULL;
+                const char *options = NULL;
 
-                struct partition {
-                    const char *type;
+                struct {
                     const char *label;
                     const char *node;
+                    sd_id128_t type;
+                    sd_id128_t uuid;
+                    int64_t partno;
+                    uint64_t raw_size;
+                    uint64_t offset;
                     const char *mountpoint;
-                } partition;
+                } partition = {
+                    .label = NULL,
+                    .node = NULL,
+                    .mountpoint = NULL,
+                };
 
                 static const sd_json_dispatch_field partition_dispatch_table[] = {
-                    { "type",       SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, offsetof(struct partition, type),       0              },
-                    { "label",      SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, offsetof(struct partition, label),      0              },
-                    { "node",       SD_JSON_VARIANT_STRING, json_dispatch_const_path,      offsetof(struct partition, node),       SD_JSON_STRICT },
-                    { "mountpoint", SD_JSON_VARIANT_STRING, json_dispatch_const_path,      offsetof(struct partition, mountpoint), SD_JSON_STRICT },
+                    { "type",       SD_JSON_VARIANT_STRING,   sd_json_dispatch_id128,        voffsetof(partition, type),       0              },
+                    { "label",      SD_JSON_VARIANT_STRING,   sd_json_dispatch_const_string, voffsetof(partition, label),      0              },
+                    { "node",       SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, node),       SD_JSON_STRICT },
+                    { "node",       SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, node),       SD_JSON_STRICT },
+                    { "uuid",       SD_JSON_VARIANT_STRING,   sd_json_dispatch_id128,        voffsetof(partition, uuid),       0              },
+                    { "partno",     SD_JSON_VARIANT_INTEGER,  sd_json_dispatch_int64,        voffsetof(partition, partno),     0              },
+                    { "raw_size",   SD_JSON_VARIANT_UNSIGNED, sd_json_dispatch_uint64,       voffsetof(partition, raw_size),   0              },
+                    { "offset",     SD_JSON_VARIANT_UNSIGNED, sd_json_dispatch_uint64,       voffsetof(partition, offset),     0              },
+                    { "mountpoint", SD_JSON_VARIANT_STRING,   json_dispatch_const_path,      voffsetof(partition, mountpoint), SD_JSON_STRICT },
                     {},
                 };
 
+                log_error("Got partition before dispatch");
                 r = sd_json_dispatch(p.partition, partition_dispatch_table, SD_JSON_ALLOW_EXTENSIONS, &partition);
-                if (r < 0)
+                if (r < 0) {
+                    log_error_errno(r, "Failed dispatch %m");
                         return result->ret = r;
+                }
 
-                log_error("Got partiton with type=%s, label=%s, node=%s, mountpoint=%s", partition.type, partition.label, partition.node, partition.mountpoint);
+                log_error("Got partiton with abel=%s, node=%s", partition.label, partition.node);
 
-                designator = partition_designator_from_string(partition.type);
-                if (result->context->partitions[designator].found) {
+                gpt_type = gpt_partition_type_from_uuid(partition.type);
+                if (gpt_type.designator < 0 || gpt_type.designator >= _PARTITION_DESIGNATOR_MAX)
+                        return result->ret = 0; /* TODO: is this correct? */
+
+                if (gpt_type.arch >= 0 && gpt_type.arch != native_architecture())
+                        return result->ret = 0; /* TODO: is this correct? */
+
+                log_error("Got partiton with type=%s, label=%s, node=%s, mountpoint=%s", partition_designator_to_string(gpt_type.designator), partition.label, partition.node, partition.mountpoint);
+
+                /* TODO: mount_image_privatly sets the mount_options to NULL */
+                options = mount_options_from_designator(/* mount_options= */ NULL, gpt_type.designator);
+                if (options) {
+                        o = strdup(options);
+                        if (!o)
+                                return -ENOMEM;
+                }
+
+                log_error("Found designator: %s", partition_designator_to_string(gpt_type.designator));
+                if (result->context->dissected_image->partitions[gpt_type.designator].found) {
                     // TODO: check if we should use this parititon
-                    log_error("Should use a differnt parititon, because we found two off the same type");
+                    log_error("Should use a differnt parititon, because we found two of the same type");
+                    return 0;
                 } else {
-                        result->context->partitions[designator] = (Partition) {
+                        _cleanup_close_ int fsmount_fd = - EBADF;
+                        _cleanup_close_ int mount_nodefd = -EBADF;
+                        _cleanup_free_ char *fstype = NULL;
+                        //_cleanup_free_ char *decrypted_node = NULL;
+
+                        if (partition.mountpoint) {
+                                r = get_mount_fd_from_path(partition.mountpoint, &fsmount_fd);
+                                if (r < 0)
+                                        return 0;
+
+                              //  r = get_device_path_from_mountpoint(partition.mountpoint, &decrypted_node);
+                              //  log_error("Found decrypted node %s", decrypted_node);
+                              //  if (r < 0)
+                              //          return r;
+                                struct statfs sfs;
+
+                                if (statfs(partition.mountpoint, &sfs) < 0)
+                                    return log_debug_errno(errno, "Failed to statfs %s: %m", partition.mountpoint);
+
+                            /* Returns a static string like "btrfs", "ext4", "tmpfs", "overlayfs", etc. */
+                            const char *fstype2 = fs_type_to_string(sfs.f_type);
+                            fstype = strdup(fstype2);
+                        }
+
+                        mount_nodefd = xopenat(AT_FDCWD, partition.node, O_RDONLY|O_NONBLOCK|O_NOCTTY);
+                        if (mount_nodefd < 0)
+                                return mount_nodefd;
+
+                        if (!fstype) {
+                                r = probe_filesystem_full(mount_nodefd, partition.node, /* offset= */ 0, UINT64_MAX, /* restrict_fstypes= */ true, &fstype);
+                                if (r < 0)
+                                        return r;
+                        }
+
+                        log_error("Found partition %s with label: %s with fstype: %s", partition.node, partition.label, fstype);
+                        result->context->dissected_image->partitions[gpt_type.designator] = (DissectedPartition) {
                                 .found = true,
-                                .label = strdup(partition.label),
+                                .rw = (gpt_type.designator == PARTITION_XBOOTLDR || gpt_type.designator == PARTITION_ESP),
+                                .growfs = false, /* TODO: Not sure we want to grow */
+                                .partno = (partition.partno >= 0) ? partition.partno + 1 : -1, /* repart uses 0-based partno */
+                                .architecture = gpt_type.arch,
                                 .node = strdup(partition.node),
-                                .mountpoint = strdup(partition.mountpoint),
+                                .label = strdup(partition.label),
+                                .uuid = partition.uuid,
+                                .type_uuid = partition.type,
+                                .mount_options = TAKE_PTR(o),
+                                .mount_node_fd = TAKE_FD(mount_nodefd),
+                                .offset = partition.offset,
+                                .size = partition.raw_size,
+                                .fsmount_fd = TAKE_FD(fsmount_fd),
+                                .fstype = TAKE_PTR(fstype),
+                                .decrypted_node = NULL,
+                                //.mountpoint = strdup(partition.mountpoint),
                         };
                 }
         }
@@ -1545,7 +1678,7 @@ static int encrypt_credentials(sd_varlink **link, MachineCredentialContext *cred
         return 0;
 }
 
-static const ImagePolicy image_policy = {
+static const ImagePolicy image_policy2 = {
         .n_policies = 4,
         .policies = {
                 /* We mount / and /usr/ so that we can get access to /etc/machine-id and /etc/kernel/ */
@@ -1637,6 +1770,99 @@ static int sysinstall_context_settle_kernel_image(SysInstallContext *context,
         return 0;
 }
 
+static int context_mount_privately(
+                SysInstallContext *context,
+                DissectImageFlags flags,
+                char **ret_directory,
+                int *ret_dir_fd) {
+
+        _cleanup_(verity_settings_done) VeritySettings verity = VERITY_SETTINGS_DEFAULT;
+        _cleanup_(loop_device_unrefp) LoopDevice *d = NULL;
+        _cleanup_(dissected_image_unrefp) DissectedImage *dissected_image = NULL;
+        _cleanup_free_ char *dir = NULL;
+        int r;
+
+        /* We intend to mount this right-away, hence add the partitions if needed and pin them. */
+        flags |= DISSECT_IMAGE_ADD_PARTITION_DEVICES |
+                DISSECT_IMAGE_PIN_PARTITION_DEVICES;
+
+        /* TODO: i guess we still need this?
+        r = verity_settings_load(&verity, image,  root_hash_path=  NULL,  root_hash_sig_path=  NULL);
+        if (r < 0)
+                return log_error_errno(r, "Failed to load root hash data: %m");
+
+        r = dissected_image_load_verity_sig_partition(dissected_image, d->fd, &verity);
+        if (r < 0)
+                return r;
+
+        r = dissected_image_guess_verity_roothash(dissected_image, &verity);
+        if (r < 0)
+                return r;
+
+        r = dissected_image_decrypt_interactively(
+                        dissected_image,
+                        passphrase,
+                        ask_password_flags,
+                        &verity,
+                        image_policy,
+                        flags);
+        if (r < 0)
+                return r;
+        */
+
+        r = detach_mount_namespace();
+        if (r < 0)
+                return log_error_errno(r, "Failed to detach mount namespace: %m");
+
+        r = mkdir_p("/run/systemd/mount-rootfs", 0555);
+        if (r < 0)
+                return log_error_errno(r, "Failed to create mount point: %m");
+
+        r = dissected_image_mount_and_warn(
+                        context->dissected_image,
+                        "/run/systemd/mount-rootfs",
+                        /* uid_shift= */ UID_INVALID,
+                        /* uid_range= */ UID_INVALID,
+                        /* userns_fd= */ -EBADF,
+                        flags);
+        if (r < 0)
+                return r;
+
+        /* TODO: Not sure
+        r = loop_device_flock(d, LOCK_UN);
+        if (r < 0)
+                return r;
+                */
+
+        r = dissected_image_relinquish(context->dissected_image);
+        if (r < 0)
+                return log_error_errno(r, "Failed to relinquish DM and loopback block devices: %m");
+
+        if (ret_directory) {
+                dir = strdup("/run/systemd/mount-rootfs");
+                if (!dir)
+                        return log_oom();
+        }
+
+        if (ret_dir_fd) {
+                _cleanup_close_ int dir_fd = -EBADF;
+
+                dir_fd = xopenat(AT_FDCWD, "/run/systemd/mount-rootfs", O_DIRECTORY);
+                if (dir_fd < 0)
+                        return log_error_errno(dir_fd, "Failed to open mount point directory: %m");
+
+                *ret_dir_fd = TAKE_FD(dir_fd);
+        }
+
+        if (ret_directory)
+                *ret_directory = TAKE_PTR(dir);
+
+        //*ret_loop_device = TAKE_PTR(d);
+        return 0;
+}
+
+
+
 static int sysinstall_context_run(SysInstallContext *context) {
 
         int r;
@@ -1664,9 +1890,8 @@ static int sysinstall_context_run(SysInstallContext *context) {
         _cleanup_(loop_device_unrefp) LoopDevice *loop_device = NULL;
         _cleanup_(umount_and_freep) char *root_dir = NULL;
         _cleanup_close_ int root_fd = -EBADF;
-        r = mount_image_privately_full(
-                        context->node,
-                        &image_policy,
+        r = context_mount_privately(
+                        context,
                         DISSECT_IMAGE_REQUIRE_ROOT |
                         DISSECT_IMAGE_RELAX_VAR_CHECK |
                         DISSECT_IMAGE_ALLOW_USERSPACE_VERITY |
@@ -1676,11 +1901,8 @@ static int sysinstall_context_run(SysInstallContext *context) {
                         DISSECT_IMAGE_USR_NO_ROOT |
                         DISSECT_IMAGE_ADD_PARTITION_DEVICES |
                         DISSECT_IMAGE_PIN_PARTITION_DEVICES,
-                        /* passphrase= */ "",
-                        /* ask_password_flags= */ ASK_PASSWORD_HEADLESS,
                         &root_dir,
-                        &root_fd,
-                        &loop_device);
+                        &root_fd);
         if (r < 0)
                 return log_error_errno(r, "Failed to mount new image: %m");
 
@@ -2064,6 +2286,7 @@ static int vl_method_run(
 
         sd_varlink_server *varlink_server = sd_varlink_get_server(link);
         Hashmap **polkit_registry = ASSERT_PTR(sd_varlink_server_get_userdata(varlink_server));
+        _cleanup_(dissected_image_unrefp) DissectedImage *dissected_image = NULL;
 
         r = varlink_verify_polkit_async(
                         link,
@@ -2079,6 +2302,10 @@ static int vl_method_run(
         if (r != 0)
                 return r;
 
+        r = dissected_image_new(NULL, &dissected_image);
+        if (r < 0)
+                return r;
+
         _cleanup_(sysinstall_context_done) SysInstallContext context = (SysInstallContext) {
                 .copy_locale = p.copy_locale,
                 .copy_keymap = p.copy_keymap,
@@ -2087,6 +2314,7 @@ static int vl_method_run(
                 .touch_variables = p.variables,
                 .node = TAKE_PTR(p.node),
                 .kernel_fd = -EBADF,
+                .dissected_image = TAKE_PTR(dissected_image),
         };
 
         r = sysinstall_context_settle_definitions(&context, p.definitions);
@@ -2158,6 +2386,7 @@ static void end_marker(void) {
 
 static int run(int argc, char *argv[]) {
         int r;
+        _cleanup_(dissected_image_unrefp) DissectedImage *dissected_image = NULL;
 
         LIBBLKID_NOTE(recommended);
         LIBCRYPTO_NOTE(suggested);
@@ -2176,12 +2405,17 @@ static int run(int argc, char *argv[]) {
         if (arg_varlink)
                 return vl_server();
 
+        r = dissected_image_new(NULL, &dissected_image);
+        if (r < 0)
+                return r;
+
         _cleanup_(sysinstall_context_done) SysInstallContext context = (SysInstallContext) {
                 .copy_locale = arg_copy_locale,
                 .copy_keymap = arg_copy_keymap,
                 .copy_timezone = arg_copy_timezone,
                 .credentials = TAKE_STRUCT(arg_credentials),
                 .kernel_fd = -EBADF,
+                .dissected_image = TAKE_PTR(dissected_image),
         };
 
         r = sysinstall_context_settle_definitions(&context, arg_definitions);
