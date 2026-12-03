@@ -1647,7 +1647,7 @@ static int encrypt_credentials(sd_varlink **link, MachineCredentialContext *cred
         return 0;
 }
 
-static const ImagePolicy image_policy2 = {
+static const ImagePolicy image_policy = {
         .n_policies = 4,
         .policies = {
                 /* We mount / and /usr/ so that we can get access to /etc/machine-id and /etc/kernel/ */
@@ -1741,43 +1741,47 @@ static int sysinstall_context_settle_kernel_image(SysInstallContext *context,
 
 static int context_mount_privately(
                 SysInstallContext *context,
-                DissectImageFlags flags,
                 char **ret_directory,
                 int *ret_dir_fd) {
 
         _cleanup_(verity_settings_done) VeritySettings verity = VERITY_SETTINGS_DEFAULT;
-        _cleanup_(loop_device_unrefp) LoopDevice *d = NULL;
-        _cleanup_(dissected_image_unrefp) DissectedImage *dissected_image = NULL;
         _cleanup_free_ char *dir = NULL;
+        _cleanup_close_ int node_fd = -EBADF;
+        DissectImageFlags flags;
         int r;
 
-        /* We intend to mount this right-away, hence add the partitions if needed and pin them. */
-        flags |= DISSECT_IMAGE_ADD_PARTITION_DEVICES |
+        flags = DISSECT_IMAGE_REQUIRE_ROOT |
+                DISSECT_IMAGE_RELAX_VAR_CHECK |
+                DISSECT_IMAGE_ALLOW_USERSPACE_VERITY |
+                DISSECT_IMAGE_DISCARD_ANY |
+                DISSECT_IMAGE_GPT_ONLY |
+                DISSECT_IMAGE_FSCK |
+                DISSECT_IMAGE_USR_NO_ROOT |
+                DISSECT_IMAGE_ADD_PARTITION_DEVICES |
                 DISSECT_IMAGE_PIN_PARTITION_DEVICES;
 
-        /* TODO: i guess we still need this?
-        r = verity_settings_load(&verity, image,  root_hash_path=  NULL,  root_hash_sig_path=  NULL);
-        if (r < 0)
-                return log_error_errno(r, "Failed to load root hash data: %m");
 
-        r = dissected_image_load_verity_sig_partition(dissected_image, d->fd, &verity);
+        node_fd = xopenat(AT_FDCWD, context->node, O_NONBLOCK|O_NOCTTY|O_RDONLY);
+        if (node_fd < 0)
+                return node_fd;
+
+        r = dissected_image_load_verity_sig_partition(context->dissected_image, node_fd, &verity);
         if (r < 0)
                 return r;
 
-        r = dissected_image_guess_verity_roothash(dissected_image, &verity);
+        r = dissected_image_guess_verity_roothash(context->dissected_image, &verity);
         if (r < 0)
                 return r;
 
         r = dissected_image_decrypt_interactively(
-                        dissected_image,
-                        passphrase,
-                        ask_password_flags,
+                        context->dissected_image,
+                        /* passphrase= */ "",
+                        /* ask_password_flags= */ ASK_PASSWORD_HEADLESS,
                         &verity,
-                        image_policy,
+                        &image_policy,
                         flags);
         if (r < 0)
                 return r;
-        */
 
         r = detach_mount_namespace();
         if (r < 0)
@@ -1796,12 +1800,6 @@ static int context_mount_privately(
                         flags);
         if (r < 0)
                 return r;
-
-        /* TODO: Not sure
-        r = loop_device_flock(d, LOCK_UN);
-        if (r < 0)
-                return r;
-                */
 
         r = dissected_image_relinquish(context->dissected_image);
         if (r < 0)
@@ -1826,7 +1824,6 @@ static int context_mount_privately(
         if (ret_directory)
                 *ret_directory = TAKE_PTR(dir);
 
-        //*ret_loop_device = TAKE_PTR(d);
         return 0;
 }
 
@@ -1861,15 +1858,6 @@ static int sysinstall_context_run(SysInstallContext *context) {
         _cleanup_close_ int root_fd = -EBADF;
         r = context_mount_privately(
                         context,
-                        DISSECT_IMAGE_REQUIRE_ROOT |
-                        DISSECT_IMAGE_RELAX_VAR_CHECK |
-                        DISSECT_IMAGE_ALLOW_USERSPACE_VERITY |
-                        DISSECT_IMAGE_DISCARD_ANY |
-                        DISSECT_IMAGE_GPT_ONLY |
-                        DISSECT_IMAGE_FSCK |
-                        DISSECT_IMAGE_USR_NO_ROOT |
-                        DISSECT_IMAGE_ADD_PARTITION_DEVICES |
-                        DISSECT_IMAGE_PIN_PARTITION_DEVICES,
                         &root_dir,
                         &root_fd);
         if (r < 0)
